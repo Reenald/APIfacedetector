@@ -1,47 +1,83 @@
-from flask import Blueprint, request, jsonify
 import os
+import json
+from flask import Blueprint, request, jsonify
 import face_recognition
+from werkzeug.utils import secure_filename
+import numpy as np
 
-register_bp = Blueprint('register', __name__)
+register_bp = Blueprint("register", __name__)
 
-REGISTERED_FOLDER = 'registered_faces'
+UPLOAD_FOLDER = "uploads"
+REGISTERED_FOLDER = "registered_faces"
+
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(REGISTERED_FOLDER, exist_ok=True)
 
-def get_face_encoding(image_path):
-    img = face_recognition.load_image_file(image_path)
-    encodings = face_recognition.face_encodings(img)
-    return encodings[0] if len(encodings) > 0 else None
+DB_FILE = "faces_db.json"
 
-@register_bp.route('/register', methods=['POST'])
-def register_face():
-    if 'image' not in request.files or 'username' not in request.form:
-        return jsonify({'error': 'Username dan image harus disertakan'}), 400
 
-    file = request.files['image']
-    username = request.form['username']
+# ===== Fungsi bantu =====
+def load_db():
+    if os.path.exists(DB_FILE):
+        with open(DB_FILE, "r") as f:
+            data = json.load(f)
+            # ubah list ke numpy array
+            return {k: np.array(v) for k, v in data.items()}
+    return {}
 
-    if file.filename == '':
-        return jsonify({'error': 'File tidak valid'}), 400
 
-    save_path = os.path.join(REGISTERED_FOLDER, f"{username}.jpg")
-    file.save(save_path)
+def save_db(db):
+    with open(DB_FILE, "w") as f:
+        # ubah numpy array ke list biar bisa di-JSON
+        json.dump({k: v.tolist() for k, v in db.items()}, f)
 
-    new_encoding = get_face_encoding(save_path)
-    if new_encoding is None:
-        os.remove(save_path)
-        return jsonify({'status': 'failure', 'message': 'Wajah tidak terdeteksi'}), 400
 
-    # cek duplikat
-    for existing_file in os.listdir(REGISTERED_FOLDER):
-        existing_path = os.path.join(REGISTERED_FOLDER, existing_file)
-        if existing_path == save_path:
-            continue
+# load database awal
+registered_faces = load_db()
 
-        existing_encoding = get_face_encoding(existing_path)
-        if existing_encoding is not None:
-            match = face_recognition.compare_faces([existing_encoding], new_encoding)[0]
-            if match:
-                os.remove(save_path)
-                return jsonify({'status': 'failure', 'message': 'Wajah sudah pernah diregistrasi'}), 400
 
-    return jsonify({'status': 'success', 'message': f'Wajah {username} berhasil diregistrasi.'}), 200
+# ===== Endpoint Register =====
+@register_bp.route("/register", methods=["POST"])
+def register():
+    if "file" not in request.files:
+        return jsonify({"status": "error", "message": "File harus disertakan"}), 400
+
+    file = request.files["file"]
+    username = request.form.get("username")
+
+    if not username:
+        return jsonify({"status": "error", "message": "Username wajib diisi"}), 400
+
+    # Simpan sementara ke uploads/
+    filename = secure_filename(file.filename)
+    filepath = os.path.join(UPLOAD_FOLDER, filename)
+    file.save(filepath)
+
+    # Load gambar
+    img = face_recognition.load_image_file(filepath)
+    face_locations = face_recognition.face_locations(img)
+    face_encodings = face_recognition.face_encodings(img, face_locations)
+
+    if len(face_encodings) == 0:
+        return jsonify({"status": "error", "message": "Tidak ada wajah terdeteksi"}), 400
+    if len(face_encodings) > 1:
+        return jsonify({"status": "error", "message": "Hanya boleh satu wajah"}), 400
+
+    new_face_encoding = face_encodings[0]
+
+    # Cek duplikat wajah
+    for name, encoding in registered_faces.items():
+        match = face_recognition.compare_faces([encoding], new_face_encoding, tolerance=0.5)
+        if match[0]:
+            return jsonify({"status": "failed", "message": f"Wajah sudah terdaftar sebagai {name}"}), 400
+
+    # Simpan encoding ke database
+    registered_faces[username] = new_face_encoding
+    save_db(registered_faces)
+
+    # Simpan salinan foto ke folder registered_faces dengan nama username
+    new_filename = f"{username}.jpg"
+    new_filepath = os.path.join(REGISTERED_FOLDER, new_filename)
+    file.save(new_filepath)
+
+    return jsonify({"status": "success", "message": f"Wajah {username} berhasil diregister"})
